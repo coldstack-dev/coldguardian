@@ -137,6 +137,17 @@ feed refresh as Unix timestamps. Each entry is `fresh`, `stale`, `missing` or
 Before the first scan a configuration-only response has no freshness record.
 Pass `--config` to check a separate configuration file.
 
+`coldguardian doctor [--config PATH] [--json]` runs a strictly offline, read-only
+readiness check without network requests or disk writes. It probes local runtime
+prerequisites (Python 3.11+, `nmap`, `ip`, plus optional `ss` and `tailscale`)
+and inspects the configuration, output directory, baseline, saved state, latest
+report, and configured feed cache using symlink-safe reads. It exits 0 when core
+prerequisites, configuration, and saved state are healthy, 1 on degraded checks
+(such as a stale, missing, or corrupt configured feed cache or a baseline
+fingerprint mismatch), and 2 when a core prerequisite is missing, the
+configuration is missing or invalid, saved state or reports are corrupt, a
+symlink is refused, or CLI arguments are invalid.
+
 | Status | Exit code | Meaning |
 |---|---|---|
 | `ok` | 0 | The command completed. |
@@ -165,6 +176,50 @@ New devices and TCP ports stay in the findings until you approve an updated
 baseline. Reports also describe gaps such as scan timeouts, unreachable
 devices, and unread log data.
 
+## Watch local inventory between scans
+
+Run `coldguardian watch` in the foreground to check local inventory every 60
+seconds. The watch reads existing tables without probing devices. It can run
+without setup. Use Ctrl+C or SIGTERM to stop it.
+
+```sh
+coldguardian watch --once --json
+coldguardian watch --interval 30 --sources arp,tailscale,listeners --notify --json
+```
+
+`--sources` defaults to all three collectors. `arp` reads Linux ARP and IPv6
+neighbor entries with `ip` and falls back to `/proc/net/arp` for IPv4. On
+macOS and BSD it uses `arp -an`. With a configuration, the watch limits
+neighbors to `lan_cidr`. `tailscale` reads the local peer table when Tailscale
+is running. `listeners` uses `ss` to read local IPv4 and IPv6 TCP listeners
+and bound UDP sockets. Listener counts include loopback sockets. Exposure
+findings cover non-loopback bindings, with process names when visible.
+
+The watch reads the scan baseline and saves its own snapshot and delivery
+history in `watch-state.json`. The state directory defaults to the configured
+`output_dir` or the user's local Coldguardian state directory. `--state-dir`
+overrides the watch state location. With a configuration, the scan baseline
+still comes from `output_dir`. Known neighbors, configured Tailscale peer
+addresses, and approved TCP ports on the exact configured local address are
+recognized on the first pass. A newly observed MAC for a known address or a
+wider socket binding can still produce a finding.
+
+`--json` prints one object per pass, or newline-delimited JSON in loop mode.
+Each object has a schema version, a UTC timestamp, per-source counts, and
+diffs for newly observed unapproved changes and observed removals. A `null`
+count means the source was unavailable. The watch retains the last successful
+snapshot for that source. A successful pass exits 0 with `--once`, even if
+the report has changes. Invalid arguments or unreadable state exit 2. The
+polling interval must be at least 5 seconds in loop mode and positive with
+`--once`.
+
+`--notify` sends change categories and counts to the configured destinations.
+Each destination receives an unapproved change once while it remains present.
+A failed delivery is retried on a later pass. If a change disappears and then
+reappears, it can alert again. With an approved scan baseline, use the watch
+report's `finding_id` with `coldguardian approve FINDING_ID --reason "Expected change"`.
+Pass the same `--state-dir` to `approve` if you used it for `watch`.
+
 ## Configuration
 
 | Key | Meaning |
@@ -186,6 +241,10 @@ devices, and unread log data.
 | `tiers` | Opt in with `{"servers":["scanner"],"household":"lan"}`. List inventory names for servers. Other devices in the approved LAN use household rules. |
 | `dns_api` | Optional remote DNS query log. Set `provider` to `adguard` or `pihole` and `host` to an inventory name. |
 | `ntfy` | Object with `server`, `topic` and optional `detail` (`blank` or `full`). Use `null` to disable phone alerts. |
+| `alerts` | Optional list of webhook, Slack or Discord alert sinks. See [Webhook, Slack and Discord alerts](#webhook-slack-and-discord-alerts). |
+| `tls_checks` | Optional `{"files":[absolute PEM paths],"endpoints":[{"host","port","server_name"}],"warning_days":14,"critical_days":3}`. Endpoint hosts must be inventory names, loopback, or inside `lan_cidr`. Each scan reads the files and makes one 5-second unverified TLS handshake per endpoint, then alerts on certificates that expire within the thresholds or have expired. |
+| `advisories` | Optional absolute path to a local KEV-style JSON catalog (`{"vulnerabilities":[{"cveID","product","versions"}]}`, up to 16 MiB, no symlinks). Deep scans match service product and version against it offline. Only entries whose `versions` match the observed version send alerts; product-only matches appear once per service in the report and status. A malformed catalog marks coverage incomplete. |
+| `fleet_hosts` | Optional map of report labels to OpenSSH aliases for [fleet host watch](#optional-fleet-host-watch). |
 
 Configured scope is limited to RFC 1918, CGNAT (`100.64.0.0/10`), and IPv6 ULA
 (`fc00::/7`). Automatic LAN detection considers RFC 1918 and IPv6 ULA ranges.
@@ -262,7 +321,8 @@ llama-server --model qwen3.5-27b-Q4_K_M.gguf --alias Qwen3.5-27B-Q4_K_M \
 
 For a scanner on the same machine, set `model_url` to `http://localhost:8080`.
 
-To run a CPU-served advisory model as a loopback-only systemd user service, copy the packaged `coldguardian/coldguardian-model.service` template to `~/.config/systemd/user/coldguardian-model.service`, configure `MODEL_PATH` (and optional `MODEL_ALIAS`, `MODEL_PORT`, `MODEL_CONTEXT`, `MODEL_THREADS`, `PATH`, `LD_LIBRARY_PATH`) in `~/.config/coldguardian/model.env`, and set `advisory_log` in your configuration to append each live evaluation to a private JSONL file.
+To run a CPU-served advisory model as a loopback-only systemd user service, copy the packaged `coldguardian/coldguardian-model.service` template to `~/.config/systemd/user/coldguardian-model.service`, configure `MODEL_PATH` (and optional `MODEL_ALIAS`, `MODEL_PORT`, `MODEL_CONTEXT`, `MODEL_THREADS`, `MODEL_NUMA`, `PATH`, `LD_LIBRARY_PATH`) in `~/.config/coldguardian/model.env`, and set `advisory_log` in your configuration to append each live evaluation to a private JSONL file.
+When `numactl` is installed, the service runs on one NUMA node (`MODEL_NUMA`, default `--cpunodebind=0 --membind=0`); set `MODEL_NUMA=` to turn pinning off. It needs a llama.cpp build with `--load-mode` and `--spec-type ngram-cache`.
 
 ## Check links and DNS queries
 
@@ -359,6 +419,64 @@ the previous scan's approval window. Both finding commands report an expired
 ID when its scan timestamp falls outside the retained history. Bare IDs such
 as `E2` always refer to the latest saved scan.
 
+### Scan history and report diff
+
+Inspect retained scan reports without scanning or modifying files:
+
+```sh
+coldguardian history --config config.json --limit 20 --json
+coldguardian diff --config config.json --json
+coldguardian diff 20261129T110000.000000Z latest --config config.json
+```
+
+`history` lists archived scan reports newest-first (`--limit` defaults to 20)
+with each report's ID, timestamp, mode (when recorded), coverage state,
+finding/host/service counts, and whether it is `latest`. It exits 0 on a valid
+configuration (including an empty history) and 2 on bad config, invalid
+arguments, symlink refusal, or corrupt reports.
+
+`diff [FROM] [TO]` defaults to `previous` -> `latest` with no positional
+arguments, `FROM` -> `latest` with one argument, or `FROM` -> `TO` with two.
+It reports added, removed, and changed findings, added and removed hosts and
+services, and sets `coverage_warning` whenever either scan was incomplete or
+scan modes differ (for example `deep` vs `quick`) so gaps are not mistaken for
+resolved issues. It exits 0 when no new or escalated
+findings appear in `TO`, 1 when new or escalated findings appear, and 2 on
+usage errors, unknown report IDs, fewer than two reports for a default diff,
+bad config, symlink refusal, or corrupt reports.
+
+### SARIF export
+
+Export saved findings as [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html)
+for code scanning dashboards. `export` reads saved reports only. It never scans
+or uses the network, and it writes a file only with `--output`:
+
+```sh
+coldguardian export --demo
+coldguardian export --config config.json --output findings.sarif
+coldguardian export --config config.json --diff previous --min-severity high
+```
+
+| Option | Effect |
+|---|---|
+| `--format sarif` | Output format (default and only choice) |
+| `--scan STAMP` | Report ID, `latest` or `previous` (default `latest`) |
+| `--diff BASE_STAMP` | Only findings that `coldguardian diff` lists as added since this report; changed and escalated findings are left out |
+| `--min-severity` | Lowest severity to keep: `info`, `low`, `medium`, `warning`, `high`, `critical` or `expired`; `medium` and `warning` rank equally |
+| `--demo` | Use the sample findings; needs no configuration and cannot be combined with `--scan` or `--diff` |
+| `--output PATH` | Replace or create a regular file atomically with owner-only permissions; symlinks (including parent directories), `..` segments, directories and special files are refused |
+
+`critical`, `high` and `expired` become `error`, `medium` and `warning` become
+`warning`, and `low` and `info` become `note`. Coverage gaps are exported as
+findings, and routine observations are left out. `partialFingerprints` stay the
+same across scans for the same finding. `runs[0].properties` reports the scan,
+`incomplete`, the result counts and, with `--diff`, any coverage warning.
+Local file paths are left out. An absolute path with two or more parts becomes
+`<redacted>` along with the rest of that text, because paths can contain spaces.
+Results still contain device addresses and names, so review the file before you
+upload it. The command exits 0 on success and 2 on
+invalid arguments, a missing scan, or an unreadable or unsafe file.
+
 Low and Medium use the local ARP table to recognize an approved LAN device
 that moves to a new IP with the same unique MAC address. A change between
 locally administered MAC addresses at the same IP is quiet when the port
@@ -406,9 +524,107 @@ inside its `ntfy` object. Existing server/topic configurations and the older
 `COLDGUARDIAN_NTFY_TOPIC_FILE` setting retain full delivery. Raw query names,
 log lines and credentials stay local. Test with `coldguardian --test-notification`.
 
+### Webhook, Slack and Discord alerts
+
+Alert sinks are off until you add an `alerts` list:
+
+```json
+"alerts": [
+  {"kind": "slack", "url": "https://hooks.slack.com/services/..."},
+  {"kind": "discord", "url": "https://discord.com/api/webhooks/..."},
+  {"kind": "webhook", "url": "https://alerts.example.com/coldguardian"}
+]
+```
+
+- Sinks receive the event names, counts and finding IDs your level pages for.
+  Fleet alerts also include the configured report label. Addresses, SSH
+  destinations, other host labels, ports, paths, log text and banners stay
+  on the scanner. Read the details locally with `coldguardian explain FINDING_ID`.
+- URLs must use HTTPS to a public host, with no credentials or fragment. Slack and
+  Discord sinks accept only their official webhook URLs. Before each send, the
+  host name must resolve only to public addresses, and the connection goes to
+  that checked address. Requests ignore proxies and never follow redirects. Each
+  send has a 5-second total limit covering the lookup, connection and response.
+- A local receiver, such as a dashboard on your LAN, needs
+  `"allow_private_http": true` on a `webhook` sink. This permits HTTP and private
+  addresses for that sink only.
+- Each alert goes to each sink once in 14 days, and a sink gets at most one
+  message a minute. Slack and Discord messages carry up to 8 alerts and webhook
+  messages up to 50; the rest go in later messages. A held or failed alert is
+  resent on the next scan that still
+  reports it. A failed send never stops a scan. The report records an
+  `alert_sink_delivery` gap instead.
+- Treat webhook URLs as secrets. Coldguardian never prints or stores them in
+  state or reports.
+
+Check the configuration with `coldguardian notify --test --dry-run`, which prints
+each payload and sends nothing. `coldguardian notify --test` sends one test alert
+to every sink and exits 2 if any send fails. Add `--json` for structured output.
+
 Scheduled scans run as oneshot systemd user services with no Linux capabilities.
 To keep timers running after logout, enable lingering for your user with
 `loginctl enable-linger "$USER"`. This may require administrator permission.
+
+## Offline policy gate
+
+`coldguardian gate` reads the latest archived scan by default. It runs offline
+and writes no files. The exit code is 0 when the policy passes, 1 when the
+matching count exceeds the limit, or 2 for invalid input or missing, corrupt,
+or unsafe required state.
+
+```sh
+coldguardian gate --demo --fail-on medium
+coldguardian gate --config config.json --diff previous --json
+```
+
+| Option | Effect |
+|---|---|
+| `--scan STAMP` | Select a report ID, `latest` or `previous` |
+| `--diff BASE_STAMP` | Check only findings listed as added by `coldguardian diff` |
+| `--demo` | Check the built-in sample without configuration. Use on its own in place of `--scan` and `--diff` |
+| `--fail-on SEVERITY` | Count findings at this severity or higher. The default is `high`. The levels are `info`, `low`, `medium`, `warning`, `high`, `critical`, and `expired`. `medium` and `warning` rank equally |
+| `--max-findings N` | Allow up to N matching findings. The default is 0 |
+| `--ignore-rule RULE` | Exclude a category, check, or SARIF rule ID such as `coverage/dns_parse`. Repeat to exclude several rules |
+| `--ignore-approved` | Exclude exact matches to recorded human approvals for the current configuration. Hard-page findings and new devices with risky services still count toward the policy |
+| `--json` | Return a versioned verdict, effective policy, counts, and up to 50 matching findings in severity order |
+
+The severity summary counts all evaluated findings, including ignored findings.
+The verdict uses the full matching count. `violations` lists those matches
+even when the policy allows them, with local paths redacted.
+The result includes the full count in `total_violations` and sets `truncated`
+when the list is shorter.
+
+## Coding agents (MCP)
+
+`coldguardian mcp` is a read-only MCP server over stdio. Coding agents can read
+local results without parsing CLI output. It uses the setup configuration, or
+the file given with `--config`.
+
+| Tool | Returns |
+|---|---|
+| `guardian_status` | Configuration validity, scan freshness, coverage, saved fleet host-watch status and the latest scan verdict |
+| `guardian_doctor` | Offline read-only readiness diagnostic of local prerequisites, configuration, and saved state |
+| `list_findings` | Findings from the latest saved scan with their IDs (`limit` 1–200, `include_observations`) |
+| `explain_finding` | One saved finding and its plain-language summary (`finding_id`) |
+| `check_link` | A URL checked against the local feed cache (`url`) |
+| `list_reports` | Saved archived scan reports newest-first with metadata (`limit` 1–200, optional `config`) |
+| `diff_reports` | Finding and inventory diff plus coverage warning between two archived reports (optional `from_report`, `to_report`, `config`) |
+| `guardian_sarif` | SARIF 2.1.0 document, highest severity first, with `total_results` and `truncated` in `runs[0].properties` (optional `scan`, `diff_base`, `min_severity`, `demo`, `max_results` 1–100, default 50). Returns fewer results when needed to stay under the response size limit |
+| `guardian_gate` | Offline policy verdict with full counts and a bounded list of matching findings. Accepts `scan`, `diff_base`, `demo`, `fail_on`, `max_findings`, `ignore_rules`, `ignore_approved`, and `max_violations` (1–100, default 50). A failed policy returns `passed: false` as a normal tool result |
+
+The tools only read saved files. They never scan, approve findings, send
+notifications, call the local model or write files. Unknown tools, unknown
+arguments and out-of-range values are rejected. Requests over 64 KiB and
+results over 256 KiB are refused.
+
+Register it with your agent, for example Claude Code:
+
+```sh
+claude mcp add coldguardian -- coldguardian mcp
+```
+
+Other agents (Codex, Cursor, OpenCode and Antigravity) take the same command,
+`coldguardian mcp`, in their MCP server settings.
 
 ## Limitations
 
@@ -439,11 +655,49 @@ Set `"host_watch": true` and set `local_host` to the scanner's inventory name. Q
 
 The report lists local TCP listeners and bound UDP sockets with their address, port, process name, PID and binary path when visible. It uses `ss -H -tulpn` and reads the executable link in `/proc`. Missing process information, an unreadable source or unavailable `ss` produces incomplete coverage in the scan and in `coldguardian status --json`.
 
-Persistence checks cover `/root/.ssh/authorized_keys` and `/home/*/.ssh/authorized_keys`, system crontabs, periodic cron directories and user crontabs in `/var/spool/cron` or its `crontabs` directory. The watch checks systemd service and timer files, wants and requires links and unit-specific drop-ins under system and user unit directories in `/etc/systemd`, `/usr/lib/systemd` and `/lib/systemd`, local system units under `/usr/local/lib/systemd/system`, and user units under the watched homes’ `.config/systemd/user`. Custom SSH key locations, other home layouts and transient systemd units are outside this slice.
+Persistence checks cover `/root/.ssh/authorized_keys` and `.ssh/authorized_keys` in each user directory under `/home`, system crontabs, periodic cron directories and user crontabs in `/var/spool/cron` or its `crontabs` directory. The watch checks systemd service and timer files, wants and requires links and unit-specific drop-ins under system and user unit directories in `/etc/systemd`, `/usr/lib/systemd` and `/lib/systemd`, local system units under `/usr/local/lib/systemd/system`, and user units under the watched homes’ `.config/systemd/user`. Custom SSH key locations, other home layouts and transient systemd units are outside this slice.
 
 After enabling host watch, run a scan and review the listeners in the report and the paths and hashes in the latest `state.json` snapshot. Use `coldguardian --approve-baseline` to approve the current network and persistence snapshot together. The persistence reference stores paths and SHA-256 hashes. The default unprivileged service usually cannot read root's files, other users' private files, or the process owners of other users' listening sockets. Approval enrolls the files the service can read and retains prior hashes for files it could not check during a partial scan. Host-watch status stays incomplete while a gap exists. Readable changes still produce findings, and completed network scans still advance freshness and qualify for timer setup. A new or changed file on a tagged server pages at every notification level. The model has no role in that decision.
 
-Later slices cover remote collection and agents on other hosts, outbound connection snapshots, decoy canaries, auth-burst changes and a dedicated host-watch daemon or service.
+### Optional fleet host watch
+
+Install the same Coldguardian version on the authorized Linux nodes and make
+`coldguardian` available in their non-interactive SSH command path. On the
+scanner, configure OpenSSH aliases for the nodes' LAN or Tailscale destinations,
+non-interactive authentication and verified host keys. Add a `fleet_hosts` map
+to the scanner config.
+
+```json
+{
+  "fleet_hosts": {
+    "edge": "edge.example.test",
+    "storage": "storage.example.test"
+  }
+}
+```
+
+Run `coldguardian scan --fleet --json` to include all the nodes in a scan, or
+`coldguardian scan --host edge` to include one. Choose report labels you are
+comfortable sharing with configured alert sinks. Each label and SSH alias may
+use 1 to 63 ASCII letters, digits, dots, underscores or hyphens and starts with
+a letter or digit. Regular scans, timers and local host watch keep their
+existing behavior.
+
+The remote probe only reads listeners and persistence hashes. The scanner
+limits collection to four SSH sessions at a time, 15 seconds per session,
+1 MiB of stdout and 16 KiB of stderr. Reports show `ok` for a valid probe,
+`unreachable` for an SSH connection failure or timeout, and `error` for an
+invalid, oversized or failed probe. A valid probe can still report coverage
+gaps. `coldguardian status --json` and the local MCP `guardian_status` tool
+show each configured label's last result and whether coverage was complete.
+The high alert level pages for persistence drift and coverage gaps.
+
+Review the latest scan and its per-host hashes in `state.json` before running
+`coldguardian --approve-baseline`. Approval uses the current network snapshot
+and each successfully collected host in that scan. An unreachable host keeps
+its prior reference, and a partial read retains prior hashes for unreadable
+files. Run a fresh scan and review a new reference after changing a label's
+destination, including changes made inside SSH configuration.
 
 ### Optional public exposure checks
 

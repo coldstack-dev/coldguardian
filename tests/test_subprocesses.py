@@ -7,12 +7,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from coldguardian import scan, timers
+from coldguardian import doctor, fleet, scan, timers
 
 
-ALLOWLIST = {'nmap', 'ip', 'tailscale', 'ss'}
+ALLOWLIST = {'nmap', 'ip', 'tailscale', 'ss', 'arp'}
 READ_ONLY = {('ss', '-H', '-tulpn'), ('ip', '-j', 'addr'), ('ip', '-j', 'route'), ('tailscale', 'status', '--json'),
-                 ('tailscale', 'funnel', 'status', '--json')}
+             ('tailscale', 'funnel', 'status', '--json'), ('ip', '-j', 'neigh', 'show'), ('arp', '-an'), ('ss', '-H', '-tuln')}
 LIFECYCLE_CALLERS = {'check_user_manager': 'setup', 'install_scan_timers': 'setup', 'remove_scan_timers': 'uninstall'}
 USER_SYSTEMCTL = {
     'check_user_manager': [('show', '--property=Version')],
@@ -51,16 +51,23 @@ class SubprocessTests(unittest.TestCase):
                         if node.module in {'os', 'asyncio'}:
                             self.assertFalse(any(self.process_api(alias.name) for alias in node.names))
                     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == 'subprocess':
-                        self.assertIn(node.attr, {'run', 'PIPE', 'DEVNULL', 'CalledProcessError', 'SubprocessError'})
-                    if isinstance(node, ast.Attribute):
+                        if node.attr == 'Popen':
+                            self.assertEqual((path.name, scopes.get(node)), ('fleet.py', 'capture'))
+                        else:
+                            self.assertIn(node.attr, {'run', 'PIPE', 'DEVNULL', 'CalledProcessError', 'SubprocessError',
+                                                      'TimeoutExpired'})
+                    if isinstance(node, ast.Attribute) and ast.unparse(node) != 'subprocess.Popen':
                         self.assertFalse(self.process_api(node.attr), ast.unparse(node))
                     if not isinstance(node, ast.Call):
                         continue
                     call = ast.unparse(node.func)
-                    if call == 'subprocess.run':
+                    if call in ('subprocess.run', 'subprocess.Popen'):
                         self.assertTrue(all(kw.arg not in {None, 'shell', 'executable'} for kw in node.keywords))
                         launches.append((path.name, scopes.get(node)))
-                        if path.name == 'timers.py':
+                        if call == 'subprocess.Popen':
+                            self.assertEqual((path.name, scopes.get(node)), ('fleet.py', 'capture'))
+                            self.assertEqual([ast.unparse(arg) for arg in node.args], ['ssh_args(host)'])
+                        elif path.name == 'timers.py':
                             self.assertEqual(ast.unparse(node.args[0]), "['systemctl', '--user', *args]")
                         else:
                             self.assertEqual(ast.unparse(node.args[0]), 'args')
@@ -89,7 +96,20 @@ class SubprocessTests(unittest.TestCase):
                         programs.add(program)
                         if program != 'nmap':
                             read_commands.add(tuple(ast.literal_eval(argv)))
-        self.assertCountEqual(launches, [('scan.py', 'command'), ('timers.py', '_systemctl')])
+        self.assertCountEqual(
+            launches,
+            [('scan.py', 'command'), ('timers.py', '_systemctl'), ('fleet.py', 'capture'), ('doctor.py', 'probe_tool')],
+        )
+        self.assertEqual(doctor.VERSION_COMMANDS, {
+            ('nmap', '--version'), ('ip', '-V'), ('ss', '-V'), ('tailscale', '--version'),
+        })
+        self.assertEqual(fleet.ssh_args('node.example.test'), [
+            'ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=yes',
+            '-o', 'UpdateHostKeys=no', '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no',
+            '-o', 'ForwardX11=no', '-o', 'PermitLocalCommand=no', '-o', 'ControlPath=none',
+            '-o', 'RemoteCommand=none', '-o', 'SessionType=default', '-o', 'ForkAfterAuthentication=no',
+            '--', 'node.example.test', 'PYTHONDONTWRITEBYTECODE=1 coldguardian host-watch-probe',
+        ])
         self.assertEqual(programs, ALLOWLIST, f'Coldguardian subprocesses: {", ".join(sorted(programs))}')
         self.assertEqual(read_commands, READ_ONLY)
         self.assertEqual(scan.READ_COMMANDS, READ_ONLY)
@@ -133,4 +153,9 @@ class SubprocessTests(unittest.TestCase):
                          ['tailscale', 'funnel', '443'], ['tailscale', 'funnel', 'reset']):
                 with self.subTest(args=args), self.assertRaises(ValueError):
                     scan.command(args, 1)
+            launch.assert_not_called()
+        with patch('coldguardian.doctor.subprocess.run') as launch:
+            for name, flags in (('nmap', ('-sn', '192.168.1.0/24')), ('ip', ('addr',)), ('sh', ('-c', 'true'))):
+                with self.subTest(name=name, flags=flags), self.assertRaises(ValueError):
+                    doctor.probe_tool(name, required=True, flags=flags, patterns=())
             launch.assert_not_called()

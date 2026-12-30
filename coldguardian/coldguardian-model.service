@@ -6,10 +6,11 @@ After=network.target
 Type=simple
 Environment=MODEL_ALIAS=coldguardian-4b
 Environment=MODEL_PORT=8084
-Environment=MODEL_CONTEXT=16384
+Environment=MODEL_CONTEXT=8192
 Environment=MODEL_THREADS=10
+Environment="MODEL_NUMA=--cpunodebind=0 --membind=0"
 EnvironmentFile=%h/.config/coldguardian/model.env
-ExecStart=/usr/bin/env llama-server --model ${MODEL_PATH} --alias ${MODEL_ALIAS} --host 127.0.0.1 --port ${MODEL_PORT} -ngl 0 --device none --no-op-offload --jinja --reasoning off -c ${MODEL_CONTEXT} -np 1 -t ${MODEL_THREADS} -tb ${MODEL_THREADS} --no-webui
+ExecStart=/bin/sh -c 'if [ -n "$$MODEL_NUMA" ] && command -v numactl >/dev/null 2>&1 && numactl $$MODEL_NUMA true >/dev/null 2>&1; then exec numactl $$MODEL_NUMA "$$@"; fi; exec "$$@"' sh llama-server --model ${MODEL_PATH} --alias ${MODEL_ALIAS} --host 127.0.0.1 --port ${MODEL_PORT} -ngl 0 --device none --no-op-offload --jinja --reasoning off -c ${MODEL_CONTEXT} -np 1 -t ${MODEL_THREADS} -tb ${MODEL_THREADS} --load-mode none -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 1024 --no-cont-batching --cache-ram 512 --spec-type ngram-cache --spec-draft-n-max 4 --no-webui
 Restart=on-failure
 RestartSec=5
 Nice=15

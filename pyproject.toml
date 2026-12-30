@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "coldguardian"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Read-only network monitoring for your home lab"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,6 +17,9 @@ coldguardian = "coldguardian.cli:main"
 
 [tool.setuptools]
 packages = ["coldguardian"]
+
+[tool.setuptools.dynamic]
+version = {attr = "coldguardian.__version__"}
 
 [tool.setuptools.package-data]
 coldguardian = ["risky_services.json", "coldguardian-model-list.nse", "coldguardian.service", "coldguardian-model.service"]

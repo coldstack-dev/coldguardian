@@ -15,9 +15,11 @@ import subprocess
 import sys
 import time
 
-from . import dnswatch, exposure, feeds, hostwatch, model, notify, triage, wizard
+from . import advisories, certs, dnswatch, doctor, exposure, feeds, fleet, history, hostwatch, model, notify, sarif, sinks, triage, watch, wizard
+from . import __version__, gate
 from .baseline import approved_snapshot, compare_devices, differences
 from .endpoints import validate_ntfy
+from .gate import DEMO_FINDINGS
 from .levels import DEFAULT_LEVEL, LEVELS
 from .lookups import LookupContext
 from .report import (
@@ -324,7 +326,7 @@ def output_lock(outdir):
 
 
 def run(c, approve=False, profile='deep', top_ports=None, *, confirm_baseline=None,
-        scan_command=False, json_output=False, setup_inventory=False):
+        scan_command=False, json_output=False, setup_inventory=False, fleet_targets=None):
     outdir = Path(c['output_dir'])
     with output_lock(outdir) as locked:
         if not locked:
@@ -348,14 +350,19 @@ def run(c, approve=False, profile='deep', top_ports=None, *, confirm_baseline=No
                 baseline = approved_snapshot(state, c)
                 if not c.get('host_watch'):
                     baseline.pop('persistence', None)
+                previous_reference = None
                 with suppress(ValueError, TypeError, AttributeError):
-                    existing = approved_snapshot({'snapshot': dict(load_json(outdir / 'baseline.json'), complete=True)}, c)
+                    previous = load_json(outdir / 'baseline.json')
+                    existing = approved_snapshot({'snapshot': dict(previous, complete=True)}, c)
+                    previous_reference = previous
                     if 'persistence' in existing and (
                         'persistence' not in baseline or state['snapshot'].get('persistence_complete') is False
                     ):
                         baseline['persistence'] = existing['persistence'] | baseline.get('persistence', {})
                     if 'approvals' in existing:
                         baseline['approvals'] = existing['approvals']
+                if references := fleet.references(c, previous_reference, state['snapshot']):
+                    baseline['fleet_persistence'] = references
                 atomic_json(outdir / 'baseline.json', baseline)
                 report(outdir, [finding('baseline_approved')], pinned=state.get('report_timestamp'), **retention)
                 return 0
@@ -389,11 +396,15 @@ def run(c, approve=False, profile='deep', top_ports=None, *, confirm_baseline=No
             peer_changes(c, state) if confirm_baseline is None else (c.get('tailscale_peers'), [])
         )
         approved_hosts = approved['hosts'] if approved is not None else None
-        snapshot, scan_findings = scan(c, profile, approved_hosts, top_ports, observed_peers=peers or ())
+        previous_kev = (previous_findings(state, 'advisories', c['advisories'], 'kev_match')
+                        if c.get('advisories') and profile == 'deep' else [])
+        snapshot, scan_findings = scan(c, profile, approved_hosts, top_ports, observed_peers=peers or (),
+                                       recheck={(f['ip'], f['port']) for f in previous_kev if 'ip' in f and 'port' in f})
         macs = lan_macs(snapshot, c['_lan']) if snapshot else {}
         findings.extend(scan_findings)
         network_complete = not any(f['category'] == 'coverage' and f.get('component') != 'host_offline'
                                    and not f.get('optional') for f in scan_findings)
+        services_complete = network_complete
         if baseline_error:
             findings.append(finding('coverage', component='baseline_read'))
         elif baseline is None:
@@ -415,9 +426,33 @@ def run(c, approve=False, profile='deep', top_ports=None, *, confirm_baseline=No
         exposure_findings, exposure_status = exposure.collect(c, excluded=excluded)
         findings.extend(exposure_findings)
         network_complete = network_complete and 'incomplete' not in exposure_status.values()
+        checks, kept = {}, {}
+        if c.get('tls_checks'):
+            tls_findings, checks['tls_certificates'] = certs.collect(c, excluded=excluded)
+            findings.extend(tls_findings)
+        if c.get('advisories') and profile == 'deep':
+            services = [f for f in scan_findings if f['category'] == 'service']
+            kev_findings, checks['advisories'] = advisories.collect(c['advisories'], services)
+            findings.extend(kev_findings)
+            unchecked = {(f.get('ip'), f.get('port')) for f in scan_findings if f.get('component') == 'advisory_recheck'}
+            findings[:] = [f for f in findings if f.get('component') != 'advisory_recheck']
+            fresh = list(map(safe_finding, kev_findings))
+            previous = [f for f in previous_kev if f not in fresh]
+            if services_complete and checks['advisories'] == 'ok':
+                previous = advisories.unresolved(previous, services, snapshot, unchecked)
+            else:
+                checks['advisories'] = 'incomplete'
+            if previous:
+                checks['advisories'], kept['advisories'] = 'incomplete', previous
+                findings.extend(finding('coverage', component='advisory_recheck', ip=ip, port=port)
+                                for ip, port in sorted({(f.get('ip'), f.get('port')) for f in previous}))
         if c.get('host_watch'):
             host_findings, hashes, watch_status = hostwatch.collect(c, approved)
             findings.extend(host_findings)
+        if fleet_targets:
+            remote, remote_status, remote_persistence = fleet.collect(
+                fleet_targets, fleet.references(c, baseline if approved is not None else None))
+            findings.extend(remote)
         cached_domains = cached_feed_domains(c)
         checkpoints, log_findings = collect(c, state.get('checkpoints', {}), cached_domains, excluded=excluded)
         findings.extend(log_findings)
@@ -430,7 +465,7 @@ def run(c, approve=False, profile='deep', top_ports=None, *, confirm_baseline=No
         approvals = [entry['finding'] for entry in (approved or {}).get('approvals', [])]
 
         last_success = scan_timestamps(c, state)
-        if gaps <= hostwatch.GAPS.keys() and approved is not None:
+        if gaps <= (hostwatch.GAPS.keys() | fleet.GAPS.keys()) and approved is not None:
             last_success[profile] = int(time.time())
 
         def notify_pending(stamp):
@@ -443,11 +478,15 @@ def run(c, approve=False, profile='deep', top_ports=None, *, confirm_baseline=No
                     heartbeat = 'Monitoring is current. Threat findings are in the local report.'
                 else:
                     heartbeat = 'Monitoring is current. Review the local report for this week’s observations.'
-            return notify.deliver_notification(
+            outcome = notify.deliver_notification(
                 state, findings, lambda: atomic_json(outdir / 'state.json', state),
                 level=c.get('level', DEFAULT_LEVEL), target=c.get('ntfy', notify.LEGACY_TARGET),
                 approvals=approvals, stamp=stamp, heartbeat=heartbeat,
             )
+            if sinks.deliver(state, findings, c.get('alerts'), level=c.get('level', DEFAULT_LEVEL),
+                             approvals=approvals, stamp=stamp)['status'] == 'failed':
+                findings.append(finding('coverage', component='alert_sink_delivery'))
+            return outcome
 
         def save_scan(stamp):
             try:
@@ -460,19 +499,30 @@ def run(c, approve=False, profile='deep', top_ports=None, *, confirm_baseline=No
                 state['snapshot']['host_watch'] = watch_status
                 state['snapshot']['persistence'] = hashes
                 state['snapshot']['persistence_complete'] = 'host_persistence' not in gaps
+            if fleet_targets:
+                old_status = state.get('fleet_host_watch')
+                state['fleet_host_watch'] = (old_status if isinstance(old_status, dict) else {}) | remote_status
+                state['snapshot']['fleet_persistence'] = remote_persistence
             if macs:
                 state['snapshot']['macs'] = macs
             if exposure_status:
                 state['exposure'] = {k: {'config': c[k], 'status': v} for k, v in exposure_status.items()}
             else:
                 state.pop('exposure', None)
+            for key, config_key, category in CHECKS:
+                if key in checks:
+                    state[key] = {'config': c[config_key], 'status': checks[key],
+                                  'findings': [safe_finding(f) for f in findings if f['category'] == category]
+                                  + kept.get(key, [])}
+                elif not c.get(config_key):
+                    state.pop(key, None)
             if peers is not None:
                 state['tailscale_peers'] = peers
             atomic_json(outdir / 'state.json', state)
 
         record = report(outdir, findings, notify=notify_pending if confirm_baseline is None else None,
                         emit=not json_output, pinned=state.get('report_timestamp'), save_scan=save_scan,
-                        **retention)
+                        mode=profile, hosts=snapshot, **retention)
         if confirm_baseline is not None:
             try:
                 baseline = approved_snapshot(state, c)
@@ -496,30 +546,43 @@ def run(c, approve=False, profile='deep', top_ports=None, *, confirm_baseline=No
         return 1 if any(f['category'] not in ('scan_summary', 'source_summary', 'host_listener', 'service') for f in findings) else 0
 
 
-def approve_finding(c, finding_id, reason):
+def approve_finding(c, finding_id, reason, *, state_dir=None):
     if not reason or not reason.strip():
         raise ValueError('A nonempty --reason is required.')
     outdir = Path(c['output_dir'])
-    with output_lock(outdir) as locked:
+    watch_finding = finding_id.startswith('watch:')
+    watch_dir = state_dir or outdir
+    with output_lock(outdir) as locked, watch.state_lock(watch_dir) if locked and watch_finding else nullcontext():
         if not locked:
             raise ValueError('Another monitoring run is active.')
-        row, key, item = saved_finding(outdir, finding_id)
-        state = load_json(outdir / 'state.json', {})
-        if (row['timestamp'] != state.get('report_timestamp')
-                or state['snapshot']['fingerprint'] != c['_fingerprint']):
-            raise ValueError('Approve findings from the latest scan for this configuration.')
-        if item.get('delivery_class') == 'hard_page' and ('tiers' in c or item['category'] in triage.PUBLIC_EXPOSURES):
-            raise ValueError('A hard-threat finding always pages and cannot be approved.')
-        item = safe_finding(item)
-        if item['category'] in ('coverage', *notify.PAGE_NOTES) or not notify.notification_items([item]):
-            raise ValueError('This finding cannot be approved.')
+        if watch_finding:
+            item = watch.approval_finding(finding_id)
+        else:
+            if state_dir is not None:
+                raise ValueError('--state-dir is only for watch findings.')
+            row, key, item = saved_finding(outdir, finding_id)
+            state = load_json(outdir / 'state.json', {})
+            if (row['timestamp'] != state.get('report_timestamp')
+                    or state['snapshot']['fingerprint'] != c['_fingerprint']):
+                raise ValueError('Approve findings from the latest scan for this configuration.')
+            if item.get('delivery_class') == 'hard_page' and ('tiers' in c or item['category'] in triage.PUBLIC_EXPOSURES):
+                raise ValueError('A hard-threat finding always pages and cannot be approved.')
+            item = safe_finding(item)
+            if item['category'] in ('coverage', *notify.PAGE_NOTES) or not notify.notification_items([item]):
+                raise ValueError('This finding cannot be approved.')
+            finding_id = f"{row['timestamp']}:{key}"
         path = outdir / 'baseline.json'
-        baseline = approved_snapshot({'snapshot': dict(load_json(path, {}), complete=True)}, c)
+        saved = load_json(path, {})
+        baseline = approved_snapshot({'snapshot': dict(saved, complete=True)}, c)
+        if references := fleet.references(c, saved):
+            baseline['fleet_persistence'] = references
         approvals = baseline.setdefault('approvals', [])
         if any(entry['finding'] == item for entry in approvals):
             return 1, {'status': 'already_approved'}
+        if watch_finding:
+            watch.require_active_finding(watch_dir, c, finding_id)
         approval = {
-            'finding_id': f"{row['timestamp']}:{key}",
+            'finding_id': finding_id,
             'finding': item,
             'reason': reason,
             'timestamp': datetime.now(timezone.utc).isoformat(),
@@ -556,7 +619,7 @@ def finding_command(args):
             raise ValueError('Missing configuration.')
         c = config(json.loads(Path(args.config).read_text()))
         if command == 'approve':
-            code, result = approve_finding(c, args.finding_id, args.reason)
+            code, result = approve_finding(c, args.finding_id, args.reason, state_dir=args.state_dir)
         else:
             code, result = explain_saved_finding(c, args.finding_id)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
@@ -602,6 +665,75 @@ def management_command(args):
     return code
 
 
+def notify_command(args):
+    try:
+        if not args.config:
+            raise ValueError('Missing configuration.')
+        c = config(json.loads(Path(args.config).read_text()))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+        print(error, file=sys.stderr)
+        code, status, results = 2, 'failed', []
+    else:
+        results = sinks.test(c.get('alerts') or [], dry_run=args.dry_run)
+        failed = any(r['status'] == 'failed' for r in results)
+        code, status = (2, 'failed') if failed else (0, 'ok' if results else 'disabled')
+    if args.json:
+        print(json.dumps({'command': 'notify', 'status': status, 'exit_code': code, 'sinks': results}))
+        return code
+    if status == 'disabled':
+        print('No alert sinks are configured.')
+    for result in results:
+        outcome = {'dry_run': 'would send ' + json.dumps(result.get('payload')), 'accepted': 'accepted'}
+        print(f"{result['kind']} ({result['host']}): "
+              + outcome.get(result['status'], 'failed (' + result.get('error_type', 'Error') + ')'))
+    return code
+
+
+def watch_command(args):
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        settings = config(json.loads(Path(args.config).read_text())) if args.config else {}
+        directory = args.state_dir or Path(settings.get('output_dir', wizard.setup_state()))
+        baseline_dir = Path(settings.get('output_dir', directory))
+        while not stopping:
+            try:
+                with watch.state_lock(directory):
+                    result = watch.tick(directory, baseline_dir, settings, args.sources,
+                                        send_notifications=args.notify, stopping=lambda: stopping)
+            except watch.WatchLockBusyError as error:
+                if args.once:
+                    raise
+                print(f'Watch pass skipped. {error}', file=sys.stderr, flush=True)
+            else:
+                if args.json:
+                    print(json.dumps(result, sort_keys=True), flush=True)
+                else:
+                    counts = ', '.join(f'{source}={count if count is not None else "unavailable"}'
+                                       for source, count in result['collected'].items())
+                    print(f"{result['timestamp']}  {counts}  notification={result['notification']}", flush=True)
+                    for kind, items in result['diff'].items():
+                        for item in items:
+                            print(kind, json.dumps(item, sort_keys=True), flush=True)
+            if args.once or stopping:
+                break
+            deadline = time.monotonic() + args.interval
+            while not stopping and (remaining := deadline - time.monotonic()) > 0:
+                time.sleep(min(remaining, 0.2))
+        return 0
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        print(f'Watch failed ({type(error).__name__}). {error}', file=sys.stderr)
+        return 2
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+
+
 def scan_timestamps(c, state):
     snapshot, history = state.get('snapshot'), state.get('last_success')
     if isinstance(snapshot, dict) and snapshot.get('fingerprint') == c['_fingerprint'] and isinstance(history, dict):
@@ -629,6 +761,17 @@ def freshness(c, last_success):
     return result
 
 
+def previous_findings(state, key, config, category):
+    saved = state.get(key)
+    if not isinstance(saved, dict) or saved.get('config') != config or not isinstance(saved.get('findings'), list):
+        return []
+    return [safe_finding(f) for f in saved['findings'] if isinstance(f, dict) and f.get('category') == category]
+
+
+CHECKS = (('tls_certificates', 'tls_checks', 'tls_expiry'), ('advisories', 'advisories', 'kev_match'))
+CHECK_LABELS = {'tls_certificates': 'TLS certificate expiry', 'advisories': 'Offline advisory matching'}
+
+
 def status_command(args):
     path = Path(args.config) if args.config else wizard.setup_config()
     details = {}
@@ -643,7 +786,7 @@ def status_command(args):
     else:
         code, status = 0, 'ok'
         sources = [key for key in exposure.STATUS if c.get(key)]
-        if args.json or sources or c.get('host_watch'):
+        if args.json or sources or c.get('host_watch') or c.get('fleet_hosts') or any(c.get(k) for _, k, _ in CHECKS):
             try:
                 state = load_json(Path(c['output_dir']) / 'state.json')
             except (OSError, ValueError, RecursionError):
@@ -660,6 +803,29 @@ def status_command(args):
                     code, status = 2, 'incomplete'
                 if not args.json:
                     print(f"Host watch ({hostwatch.SCOPE}): {details['host_watch']['status']}.")
+            if c.get('fleet_hosts'):
+                summaries = details['fleet_host_watch'] = fleet.summaries(c, state)
+                if any(not row['coverage_complete'] for row in summaries):
+                    code, status = 2, 'incomplete'
+                if not args.json:
+                    for row in summaries:
+                        coverage = ' (incomplete coverage)' if row['status'] == 'ok' and not row['coverage_complete'] else ''
+                        print(f"Host watch on {row['host']}: {row['status']}{coverage}.")
+            for key, config_key, category in CHECKS:
+                if not c.get(config_key):
+                    continue
+                saved = state.get(key) if isinstance(state, dict) else None
+                current = isinstance(saved, dict) and saved.get('config') == c[config_key]
+                result = saved.get('status') if current else None
+                found = saved.get('findings') if current and isinstance(saved.get('findings'), list) else []
+                if result != 'ok':
+                    result = 'incomplete'
+                    code, status = 2, 'incomplete'
+                details[key] = {'status': result, 'findings': [
+                    item for item in map(safe_finding, filter(lambda f: isinstance(f, dict), found))
+                    if item['category'] == category]}
+                if not args.json:
+                    print(f"{CHECK_LABELS[key]}: {result}; {len(details[key]['findings'])} findings.")
             if sources:
                 saved = state.get('exposure') if isinstance(state, dict) else None
                 coverage = {}
@@ -681,15 +847,110 @@ def status_command(args):
     return code
 
 
-DEMO_FINDINGS = (
-    finding('scan_summary', host_count=4, network_complete=True, log_sources=0, log_coverage_complete=True),
-    finding('new_device', ip='192.168.1.23'),
-    finding('new_ports', ip='192.168.1.23', ports=[22, 8080]),
-)
+def doctor_command(args):
+    result = doctor.run_doctor(args.config)
+    if args.json:
+        print(json.dumps(result, sort_keys=True))
+    else:
+        print(doctor.format_doctor_text(result))
+    return result['exit_code']
+
+
+def history_command(args):
+    try:
+        history.validate_limit(args.limit)
+        if not args.config:
+            raise ValueError('Missing configuration.')
+        c = history.read_config_file(args.config)
+        result = history.list_reports(c, limit=args.limit)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+        print(error, file=sys.stderr)
+        if args.json:
+            print(json.dumps({
+                'schema_version': 1, 'command': 'history', 'status': 'failed',
+                'exit_code': 2, 'error_type': type(error).__name__, 'message': str(error)[:300],
+            }, sort_keys=True))
+        return 2
+    if args.json:
+        print(json.dumps(result, sort_keys=True))
+    else:
+        print(history.format_history_table(result))
+    return 0
+
+
+def diff_command(args):
+    try:
+        if args.from_report is not None:
+            history.validate_report_ref(args.from_report)
+        if args.to_report is not None:
+            history.validate_report_ref(args.to_report)
+        if not args.config:
+            raise ValueError('Missing configuration.')
+        c = history.read_config_file(args.config)
+        result = history.diff_reports(c, from_report=args.from_report, to_report=args.to_report)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+        print(error, file=sys.stderr)
+        if args.json:
+            print(json.dumps({
+                'schema_version': 1, 'command': 'diff', 'status': 'failed',
+                'exit_code': 2, 'error_type': type(error).__name__, 'message': str(error)[:300],
+            }, sort_keys=True))
+        return 2
+    if args.json:
+        print(json.dumps(result, sort_keys=True))
+    else:
+        print(history.format_diff_text(result))
+    return result['exit_code']
+
+
+def export_command(args):
+    try:
+        if args.demo:
+            document = sarif.build({'findings': DEMO_FINDINGS}, min_severity=args.min_severity)
+        else:
+            if not args.config:
+                raise ValueError('Missing configuration.')
+            c = history.read_config_file(args.config)
+            document = sarif.export_saved(c, scan=args.scan, diff_base=args.diff_base, min_severity=args.min_severity)
+        text = sarif.serialize(document)
+        if args.output is not None:
+            sarif.write_output(args.output, text)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+        print(error, file=sys.stderr)
+        return 2
+    if args.output is None:
+        print(text, end='')
+    return 0
+
+
+def gate_command(args):
+    try:
+        result = gate.evaluate(args.config, scan=args.scan, diff_base=args.diff_base, demo=args.demo,
+                               fail_on=args.fail_on, max_findings=args.max_findings,
+                               ignore_rules=args.ignore_rule, ignore_approved=args.ignore_approved)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+        message = 'Could not evaluate the saved report.'
+        if isinstance(error, ValueError) and not isinstance(error, UnicodeError):
+            message = sarif._clean(str(error), strict_paths=True)
+        if args.json:
+            print(sarif.serialize({'schema_version': 1, 'command': 'gate', 'status': 'failed',
+                                   'exit_code': 2, 'message': message}), end='')
+        else:
+            print(message, file=sys.stderr)
+        return 2
+    if args.json:
+        print(sarif.serialize(result), end='')
+    else:
+        source = 'demo' if result['demo'] else result['scan']
+        matching = result['summary']['matching_findings']
+        print(f"{result['status'].upper()} {source}. {matching} findings at or above "
+              f"{args.fail_on} after exclusions (limit {args.max_findings}).")
+    return result['exit_code']
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('-V', '--version', action='store_true', help='Print the version and exit')
     parser.add_argument('--config')
     commands = parser.add_subparsers(dest='feed_command')
     setup = commands.add_parser('setup', help='Configure Coldguardian and approve the first scan')
@@ -702,12 +963,37 @@ def main(argv=None):
     status = commands.add_parser('status', help='Check local configuration without scanning')
     status.add_argument('--config', default=argparse.SUPPRESS)
     status.add_argument('--json', action='store_true')
+    doctor_parser = commands.add_parser(
+        'doctor',
+        help='Run offline read-only readiness checks without scanning or writing files',
+        description=(
+            'Check local runtime prerequisites, configuration, and saved state strictly offline '
+            'without network requests or disk writes. '
+            'Exit codes: 0 = healthy, 1 = degraded (e.g. stale/missing/corrupt feed cache or '
+            'baseline mismatch), 2 = missing core prerequisite, missing/invalid/corrupt/symlink-'
+            'refused config or state, or invalid CLI arguments.'
+        ),
+    )
+    doctor_parser.add_argument('--config', default=argparse.SUPPRESS)
+    doctor_parser.add_argument('--json', action='store_true', help='Print the diagnostic report as JSON')
     scan_parser = commands.add_parser('scan', help='Run a network scan and write a report')
     scan_parser.add_argument('--config', default=argparse.SUPPRESS)
     scan_parser.add_argument('--json', action='store_true')
     scan_modes = scan_parser.add_mutually_exclusive_group()
     scan_modes.add_argument('--quick', action='store_true', default=argparse.SUPPRESS)
     scan_modes.add_argument('--deep', action='store_true', default=argparse.SUPPRESS)
+    fleet_modes = scan_parser.add_mutually_exclusive_group()
+    fleet_modes.add_argument('--fleet', action='store_true', help='Include all configured SSH host-watch nodes')
+    fleet_modes.add_argument('--host', help='Include one configured SSH host-watch node by label')
+    watch_parser = commands.add_parser('watch', help='Watch local neighbors, Tailscale peers and listening sockets')
+    watch_parser.add_argument('--config', default=argparse.SUPPRESS)
+    watch_parser.add_argument('--once', action='store_true', help='Collect one snapshot and exit')
+    watch_parser.add_argument('--interval', type=float, default=60, help='Seconds between passes (default 60, minimum 5)')
+    watch_parser.add_argument('--sources', default=','.join(watch.COLLECTORS), help='Comma-separated arp,tailscale,listeners')
+    watch_parser.add_argument('--notify', action='store_true', help='Send new changes to configured alert destinations')
+    watch_parser.add_argument('--json', action='store_true', help='Print one JSON object per pass')
+    watch_parser.add_argument('--state-dir', type=Path, help='Directory for watch-state.json')
+    commands.add_parser('host-watch-probe', help='Print read-only Linux host observations for an SSH collector')
     check_link = commands.add_parser('check-link', help='Check a link against the local cache')
     check_link.add_argument('url')
     check_link.add_argument('--config', default=argparse.SUPPRESS)
@@ -715,10 +1001,59 @@ def main(argv=None):
     explain_parser = commands.add_parser('explain', help='Explain one saved finding with the local model')
     approve_parser = commands.add_parser('approve', help='Record a human approval for one finding')
     approve_parser.add_argument('--reason')
+    approve_parser.add_argument('--state-dir', type=Path, help='Directory for watch-state.json when approving a watch finding')
     for finding_parser in (explain_parser, approve_parser):
         finding_parser.add_argument('finding_id')
         finding_parser.add_argument('--config', default=argparse.SUPPRESS)
         finding_parser.add_argument('--json', action='store_true')
+    notify_parser = commands.add_parser('notify', help='Send a test alert to the configured alert sinks')
+    notify_parser.add_argument('--test', action='store_true', required=True)
+    notify_parser.add_argument('--dry-run', action='store_true', help='Print the payloads without sending')
+    notify_parser.add_argument('--config', default=argparse.SUPPRESS)
+    notify_parser.add_argument('--json', action='store_true')
+    history_parser = commands.add_parser('history', help='List saved archived scan reports newest-first')
+    history_parser.add_argument('--config', default=argparse.SUPPRESS)
+    history_parser.add_argument('--limit', type=int, default=history.DEFAULT_LIMIT,
+                                help=f'Maximum number of reports to show (default {history.DEFAULT_LIMIT})')
+    history_parser.add_argument('--json', action='store_true')
+    diff_parser = commands.add_parser('diff', help='Compare two saved archived scan reports')
+    diff_parser.add_argument('from_report', nargs='?', metavar='FROM', help='Base report ID, previous, or latest')
+    diff_parser.add_argument('to_report', nargs='?', metavar='TO', help='Target report ID, latest, or previous')
+    diff_parser.add_argument('--config', default=argparse.SUPPRESS)
+    diff_parser.add_argument('--json', action='store_true')
+    export_parser = commands.add_parser(
+        'export', help='Export saved findings as SARIF without scanning',
+        description='Export saved findings offline. Exit codes: 0 = exported, 2 = invalid arguments, '
+                    'missing scan, or unreadable or unsafe file.',
+    )
+    export_parser.add_argument('--config', default=argparse.SUPPRESS)
+    export_parser.add_argument('--format', choices=('sarif',), default='sarif', help='Output format (default sarif)')
+    export_parser.add_argument('--scan', metavar='STAMP', help='Report ID, latest or previous (default latest)')
+    export_parser.add_argument('--diff', dest='diff_base', metavar='BASE_STAMP',
+                               help='Export only findings added since this report ID, latest or previous')
+    export_parser.add_argument('--min-severity', choices=sarif.SEVERITIES,
+                               help='Leave out findings below this severity')
+    export_parser.add_argument('--demo', action='store_true', help='Export the built-in sample findings')
+    export_parser.add_argument('--output', metavar='PATH',
+                               help='Write a regular file instead of printing to stdout')
+    gate_parser = commands.add_parser('gate', help='Evaluate an archived scan against an offline policy',
+                                      description='Check saved findings. Exit 0 on pass, 1 on policy failure, '
+                                                  'and 2 on invalid input or unreadable state.')
+    gate_parser.add_argument('--config', default=argparse.SUPPRESS)
+    gate_parser.add_argument('--scan', metavar='STAMP', help='Report ID, latest or previous (default latest)')
+    gate_parser.add_argument('--diff', dest='diff_base', metavar='BASE_STAMP',
+                             help='Check only findings added since this report')
+    gate_parser.add_argument('--demo', action='store_true', help='Check the sample findings without configuration')
+    gate_parser.add_argument('--fail-on', choices=sarif.SEVERITIES, default=gate.DEFAULT_FAIL_ON,
+                             help='Minimum severity to count (default high)')
+    gate_parser.add_argument('--max-findings', type=int, default=0, metavar='N',
+                             help='Number of matching findings to allow (default 0)')
+    gate_parser.add_argument('--ignore-rule', action='append', default=[], metavar='RULE',
+                             help='Exclude a category, check, or category/check ID (repeatable)')
+    gate_parser.add_argument('--ignore-approved', action='store_true', help='Exclude findings with human approvals')
+    gate_parser.add_argument('--json', action='store_true')
+    mcp_parser = commands.add_parser('mcp', help='Serve read-only results to coding agents over stdio (MCP)')
+    mcp_parser.add_argument('--config', default=argparse.SUPPRESS)
     feed_commands = commands.add_parser('feeds', help='Manage the local feed cache').add_subparsers(required=True)
     feed_update = feed_commands.add_parser('update', help='Refresh the cache from the configured source')
     feed_update.add_argument('--config', default=argparse.SUPPRESS)
@@ -730,6 +1065,20 @@ def main(argv=None):
     modes.add_argument('--quick', action='store_true', help='scan known hosts on baseline ports (default)')
     modes.add_argument('--deep', action='store_true', help='scan the whole scope, all TCP ports, with service names; takes minutes')
     args = parser.parse_args(argv)
+    if args.version:
+        if len(sys.argv[1:] if argv is None else argv) != 1:
+            parser.error('--version takes no other arguments')
+        print(f'coldguardian {__version__}')
+        return 0
+    if args.feed_command == 'host-watch-probe':
+        if args.config or args.approve_baseline or args.test_notification or args.notify_failure or args.quick or args.deep:
+            parser.error('host-watch-probe cannot be combined with other modes')
+        signal.alarm(fleet.DEADLINE)
+        try:
+            print(json.dumps(hostwatch.probe()))
+        finally:
+            signal.alarm(0)
+        return 0
     if args.feed_command == 'demo':
         if args.config or args.approve_baseline or args.test_notification or args.notify_failure or args.quick or args.deep:
             parser.error('demo cannot be combined with other modes')
@@ -740,12 +1089,51 @@ def main(argv=None):
         if args.approve_baseline or args.test_notification or args.notify_failure or args.quick or args.deep:
             parser.error('status cannot be combined with another mode')
         return status_command(args)
+    if args.feed_command == 'doctor':
+        if args.approve_baseline or args.test_notification or args.notify_failure or args.quick or args.deep:
+            parser.error('doctor cannot be combined with another mode')
+        return doctor_command(args)
     if args.feed_command in ('setup', 'uninstall'):
         if args.config or args.approve_baseline or args.test_notification or args.notify_failure or args.quick or args.deep:
             parser.error('setup and uninstall use the default paths and cannot be combined with other modes')
         return management_command(args)
+    if args.feed_command == 'gate':
+        if args.approve_baseline or args.test_notification or args.notify_failure or args.quick or args.deep:
+            gate_parser.error('gate cannot be combined with another mode')
+        if args.demo and (args.scan is not None or args.diff_base is not None):
+            gate_parser.error('--demo cannot be combined with --scan or --diff')
+        if not args.demo and not args.config and wizard.setup_config().is_file():
+            args.config = str(wizard.setup_config())
+        return gate_command(args)
     if not args.config and wizard.setup_config().is_file():
         args.config = str(wizard.setup_config())
+    if args.feed_command == 'watch':
+        if args.approve_baseline or args.test_notification or args.notify_failure or args.quick or args.deep:
+            watch_parser.error('watch cannot be combined with another mode')
+        if not math.isfinite(args.interval) or args.interval <= 0 or (not args.once and args.interval < 5):
+            watch_parser.error('--interval must be positive and at least 5 seconds in loop mode')
+        selected = {source.strip() for source in args.sources.split(',')}
+        if selected - watch.COLLECTORS.keys():
+            watch_parser.error('--sources must list arp, tailscale or listeners')
+        args.sources = [source for source in watch.COLLECTORS if source in selected]
+        return watch_command(args)
+    if args.feed_command in ('history', 'diff'):
+        if args.approve_baseline or args.test_notification or args.notify_failure or args.quick or args.deep:
+            parser.error(f'{args.feed_command} cannot be combined with another mode')
+        return history_command(args) if args.feed_command == 'history' else diff_command(args)
+    if args.feed_command == 'export':
+        if args.approve_baseline or args.test_notification or args.notify_failure or args.quick or args.deep:
+            export_parser.error('export cannot be combined with another mode')
+        if args.demo and (args.scan is not None or args.diff_base is not None):
+            export_parser.error('--demo cannot be combined with --scan or --diff')
+        return export_command(args)
+    if args.feed_command in ('notify', 'mcp'):
+        if args.approve_baseline or args.test_notification or args.notify_failure or args.quick or args.deep:
+            parser.error(f'{args.feed_command} cannot be combined with another mode')
+        if args.feed_command == 'notify':
+            return notify_command(args)
+        from . import mcp
+        return mcp.serve(args.config, sys.stdin.buffer, sys.stdout.buffer)
     if args.feed_command in ('explain', 'approve'):
         if args.approve_baseline or args.test_notification or args.notify_failure or args.quick or args.deep:
             parser.error('finding commands cannot be combined with another mode')
@@ -791,7 +1179,13 @@ def main(argv=None):
         if args.deep:
             print('Deep scan started. It can take several minutes.', file=sys.stderr)
         if scan_command:
-            return run(c, profile=profile, scan_command=True, json_output=json_output)
+            options = {}
+            if args.fleet or args.host is not None:
+                hosts = c.get('fleet_hosts', {})
+                if not hosts or (args.host is not None and args.host not in hosts):
+                    raise ValueError('select a configured fleet host')
+                options['fleet_targets'] = hosts if args.fleet else {args.host: hosts[args.host]}
+            return run(c, profile=profile, scan_command=True, json_output=json_output, **options)
         return run(c, args.approve_baseline, profile)
     except Exception as error:
         expected = isinstance(error, (OSError, ValueError, TypeError, KeyError, AttributeError))

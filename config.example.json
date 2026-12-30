@@ -5,6 +5,7 @@
     "scanner": "YOUR_SCANNER_IPV4"
   },
   "local_host": "scanner",
+  "fleet_hosts": {},
   "tailscale_peers": [],
   "wireguard_subnets": [],
   "output_dir": "/var/lib/coldguardian"

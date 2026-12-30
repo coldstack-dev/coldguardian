@@ -7,10 +7,11 @@ import time
 import urllib.error
 import urllib.request
 
-from . import exposure, hostwatch
+from . import exposure, fleet, hostwatch
 from .levels import DEFAULT_LEVEL, LEVELS
 from .endpoints import valid_topic
 from .report import qualified_finding_id, safe_finding
+from .scan import valid_ip
 
 
 TOPIC_ENV = 'COLDGUARDIAN_NTFY_TOPIC_FILE'
@@ -114,27 +115,36 @@ FINDING_LABELS = {
 }
 ROUTINE_CATEGORIES = {'baseline_approved', 'baseline_enrolled', 'host_listener', 'observed_host', 'scan_summary', 'source_summary'}
 COVERAGE_EVENTS = {
-    *exposure.STATUS, *hostwatch.GAPS,
+    *exposure.STATUS, *hostwatch.GAPS, *fleet.GAPS,
     'lan_discovery', 'host_discovery', 'host_offline', 'tcp_scan', 'tailscale_status', 'wireguard_discovery',
     'log_read', 'log_backlog', 'dns_parse', 'state_read',
     'baseline_read', 'baseline_approval', 'configuration_or_io', 'overlapping_run',
-    'feed_cache_missing', 'feed_cache_invalid', 'feed_cache_stale',
+    'feed_cache_missing', 'feed_cache_invalid', 'feed_cache_stale', 'tls_certificates', 'advisory_catalog',
 }
 PAGED_TTL = 14 * 24 * 60 * 60
 MAX_SAVED = 200
 DIGEST_HOUR = 8
 
 
+def risky_service_hosts(findings):
+    return {ip for item in findings if item.get('category') == 'risky_service'
+            and (ip := valid_ip(item.get('ip')))}
+
+
+def approval_can_suppress(item, route, risky_hosts):
+    return route != 'hard_page' and not (item['category'] == 'new_device' and item.get('ip') in risky_hosts)
+
+
 def notification_items(findings, approvals=(), *, stamp=None, group_by_origin=False):
     safe = [(safe_finding(f), f.get('model_label') == 'needs_human') for f in findings]
-    risky_hosts = {item['ip'] for item, _ in safe if item['category'] == 'risky_service' and 'ip' in item}
+    risky_hosts = risky_service_hosts(findings)
     items = {}
     for index, (item, needs_human) in enumerate(safe):
         category = item['category']
         if category in ROUTINE_CATEGORIES:
             continue
         route = findings[index].get('delivery_class')
-        if item in approvals and route != 'hard_page' and not (category == 'new_device' and item.get('ip') in risky_hosts):
+        if item in approvals and approval_can_suppress(item, route, risky_hosts):
             continue
         ip, host, client = item.get('ip', 'an unlisted address'), item.get('host', ''), item.get('client_ip', '')
         where = (' on ' + host if host else '') + (' from ' + client if client else '')
@@ -164,13 +174,29 @@ def notification_items(findings, approvals=(), *, stamp=None, group_by_origin=Fa
             key = 'baseline_drift:' + ip + ':' + hashlib.sha256(ports.encode()).hexdigest()
             text = 'Previously approved ports no longer observed open on ' + ip + ': ' + ports
         elif category == 'persistence_drift':
-            identity = json.dumps([ip, item.get('path'), item.get('sha256')])
+            origin = ['fleet', host] if item.get('scope') == fleet.SCOPE else ip
+            identity = json.dumps([origin, item.get('path'), item.get('sha256')])
             key = category + ':' + hashlib.sha256(identity.encode()).hexdigest()
             text = 'Persistence file ' + item.get('change', 'changed') + where + '. Review the local report.'
             event = 'baseline_drift'
         elif category in ('upnp_mapping', 'tailscale_funnel'):
             text = exposure.description(item)
             key = category + ':' + hashlib.sha256(text.encode()).hexdigest()
+        elif category == 'tls_expiry':
+            server_name = item.get('server_name', '').casefold()
+            endpoint = ip + ':' + str(item.get('port', '?')) if 'ip' in item else 'a monitored file'
+            endpoint += f' ({server_name})' if server_name else ''
+            when = 'expired' if item.get('severity') == 'expired' else f"expires in {item.get('days_left', '?')} days"
+            text = f"TLS certificate at {endpoint} {when}. Review the local report."
+            identity = json.dumps([item.get('path'), item.get('ip'), item.get('port'), server_name,
+                                   item.get('severity'), item.get('not_after')])
+            key = category + ':' + hashlib.sha256(identity.encode()).hexdigest()
+        elif category == 'kev_match':
+            if item.get('match') != 'version':
+                continue
+            endpoint = ip + ':' + str(item.get('port', '?'))
+            key = 'kev_match:' + endpoint + ':' + item.get('cve', '')
+            text = f"Known exploited vulnerability {item.get('cve', '')} may affect {item.get('product', 'a service')} on {endpoint}"
         elif category in PAGE_NOTES:
             key, text = category, PAGE_NOTES[category]
         elif category in FINDING_LABELS:
@@ -187,6 +213,8 @@ def notification_items(findings, approvals=(), *, stamp=None, group_by_origin=Fa
         if route == 'hard_page':
             key = 'hard:' + key
         slot = items.setdefault(key, {'text': text, 'count': 0, 'page_events': set()})
+        if item.get('scope') == fleet.SCOPE and host:
+            slot['fleet_host'] = host
         if group_by_origin and (origin := item.get('client_ip') or item.get('ip') or item.get('host')):
             slot['origin'] = origin
         if stamp is not None:

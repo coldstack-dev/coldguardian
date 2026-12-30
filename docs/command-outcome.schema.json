@@ -9,6 +9,31 @@
       "type": "object", "additionalProperties": false, "required": ["scope", "status"],
       "properties": {"scope": {"const": "this machine only"}, "status": {"enum": ["ok", "incomplete"]}}
     },
+    "fleet_host_watch": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["host", "status", "coverage_complete"],
+        "properties": {
+          "host": {"type": "string", "minLength": 1},
+          "status": {"enum": ["ok", "unreachable", "error", "not_scanned"]},
+          "coverage_complete": {"type": "boolean"}
+        }
+      }
+    },
+    "tls_certificates": {
+      "type": "object", "additionalProperties": false, "required": ["status", "findings"],
+      "properties": {
+        "status": {"enum": ["ok", "incomplete"]},
+        "findings": {"type": "array", "items": {"type": "object", "required": ["category"]}}
+      }
+    },
+    "advisories": {
+      "type": "object", "additionalProperties": false, "required": ["status", "findings"],
+      "properties": {
+        "status": {"enum": ["ok", "incomplete"]},
+        "findings": {"type": "array", "items": {"type": "object", "required": ["category"]}}
+      }
+    },
     "freshness": {
       "type": "object", "required": ["quick", "deep", "feeds"],
       "additionalProperties": {

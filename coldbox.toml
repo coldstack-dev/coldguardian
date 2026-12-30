@@ -1,0 +1,6 @@
+[checks]
+lint = true
+test = true
+
+[commands]
+test = "python3 -m scripts.run_unittest discover -s tests -v"

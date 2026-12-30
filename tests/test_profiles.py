@@ -57,9 +57,10 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(snapshot, {'172.31.250.1': [], '172.31.250.2': [22, 31337]})
         self.assertEqual(findings, [
             offline(),
-            {'category': 'service', 'ip': '172.31.250.2', 'port': 22, 'service': 'ssh', 'product': 'OpenSSH', 'auth_methods': ['password', 'publickey']},
+            {'category': 'service', 'ip': '172.31.250.2', 'port': 22, 'service': 'ssh', 'product': 'OpenSSH',
+             'version': '10.2p1 Ubuntu 2ubuntu3.8', 'auth_methods': ['password', 'publickey']},
             {'category': 'service', 'ip': '172.31.250.2', 'port': 31337, 'service': 'http',
-             'product': 'SimpleHTTPServer', 'http_title': 'Directory listing for /'},
+             'product': 'SimpleHTTPServer', 'version': '0.6', 'http_title': 'Directory listing for /'},
             {
                 'category': 'risky_service', 'rule': 'ssh-password', 'title': 'SSH offers password login',
                 'reason': 'This device offers password authentication for SSH logins. Attackers can try password after password. Keys are much safer than passwords.',

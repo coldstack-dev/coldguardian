@@ -7,3 +7,4 @@ docs/build-status.md export-ignore
 docs/v1-plan.md export-ignore
 docs/north-star.md export-ignore
 .github/workflows/tests.yml export-ignore
+.github/workflows/verify.yml export-ignore

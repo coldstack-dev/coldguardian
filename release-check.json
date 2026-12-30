@@ -2,7 +2,7 @@
   "exclude": [
     "training", "tests/test_training.py",
     "docs/build-rules.md", "docs/build-status.md", "docs/v1-plan.md", "docs/north-star.md",
-    ".github/workflows/tests.yml"
+    ".github/workflows/tests.yml", ".github/workflows/verify.yml"
   ],
   "quickstart": [
     {

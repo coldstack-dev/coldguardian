@@ -5,7 +5,7 @@ DEFAULT_LEVEL = 'medium'
 
 LOW_PAGES = frozenset({'dns_feed_match', 'link_feed_hit', 'login_burst', 'risky_new_device'})
 MEDIUM_PAGES = LOW_PAGES | {'new_device', 'new_ports', 'risky_service', 'peer_change',
-                           'baseline_missing', 'baseline_mismatch'}
+                           'baseline_missing', 'baseline_mismatch', 'tls_expiry', 'kev_match'}
 
 
 @dataclass(frozen=True)

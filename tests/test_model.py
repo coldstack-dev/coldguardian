@@ -415,3 +415,36 @@ class ModelTests(unittest.TestCase):
         self.assertIn('--jinja', unit)
         self.assertIn('EnvironmentFile=%h/.config/coldguardian/model.env', unit)
         self.assertNotIn('/home/', unit)
+
+    def test_model_service_pins_one_numa_node_only_when_numactl_exists(self):
+        from importlib.resources import files
+        import re
+        import shlex
+        import subprocess
+
+        unit = files('coldguardian').joinpath('coldguardian-model.service').read_text(encoding='utf-8')
+        env = dict(re.findall(r'^Environment="?(\w+)=(.*?)"?$', unit, re.M), MODEL_PATH='m.gguf')
+        line = re.search(r'^ExecStart=(.*)$', unit, re.M)[1]
+        command = shlex.split(re.sub(r'\$\{(\w+)\}', lambda match: env[match[1]], line).replace('$$', '$'))
+
+        def launched(tools, failing=(), **overrides):
+            with tempfile.TemporaryDirectory() as directory:
+                for tool in tools:
+                    path = Path(directory, tool)
+                    body = 'exit 1' if tool in failing else f'echo {tool} "$@"'
+                    path.write_text(f'#!/bin/sh\n{body}\n', encoding='utf-8')
+                    path.chmod(0o755)
+                result = subprocess.run(command, env={**env, **overrides, 'PATH': directory},
+                                        capture_output=True, text=True, check=True)
+                return result.stdout.split()
+
+        pinned = launched(['numactl', 'llama-server'])
+        self.assertEqual(pinned[:4], ['numactl', '--cpunodebind=0', '--membind=0', 'llama-server'])
+        for flags in (['--load-mode', 'none'], ['--spec-type', 'ngram-cache'], ['--spec-draft-n-max', '4']):
+            index = pinned.index(flags[0])
+            self.assertEqual(pinned[index:index + 2], flags)
+        self.assertEqual(launched(['llama-server']), pinned[3:])
+        self.assertEqual(launched(['numactl', 'llama-server'], failing=['numactl']), pinned[3:])
+        self.assertEqual(launched(['numactl', 'llama-server'], MODEL_NUMA=''), pinned[3:])
+        self.assertEqual(launched(['numactl', 'llama-server'], MODEL_NUMA='--physcpubind=0-9 --membind=0')[:4],
+                         ['numactl', '--physcpubind=0-9', '--membind=0', 'llama-server'])

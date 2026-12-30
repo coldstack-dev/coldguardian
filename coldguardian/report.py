@@ -1,4 +1,5 @@
 from collections import deque
+from contextlib import suppress
 import datetime
 import ipaddress
 import json
@@ -8,8 +9,9 @@ import resource
 import stat
 import tempfile
 
-from . import exposure, hostwatch
-from .scan import AUTH_METHOD, HOST_NAME, PRODUCT, SERVICE, finding, valid_ip
+from . import exposure, fleet, hostwatch
+from .advisories import CVE
+from .scan import AUTH_METHOD, HOST_NAME, PRODUCT, SERVICE, VERSION, finding, valid_ip
 from .rules import RULE_ID
 
 
@@ -70,6 +72,8 @@ def journal_rows(outdir):
         for number, line in enumerate(log, 1):
             try:
                 row = json.loads(line.decode('utf-8'))
+                if not isinstance(row, dict):
+                    raise ValueError('Report record must be a JSON object.')
                 created = archive_time(row['timestamp'])
                 if 'expired_through' in row:
                     archive_time(row['expired_through'])
@@ -78,7 +82,7 @@ def journal_rows(outdir):
                     for item in row['findings']
                 ):
                     raise ValueError('Invalid findings.')
-            except (ValueError, KeyError, TypeError) as error:
+            except (ValueError, KeyError, TypeError, RecursionError) as error:
                 if isinstance(error, json.JSONDecodeError) and not line.endswith(b'\n') and incomplete_record(error):
                     return
                 raise JournalCorruption(f'Corrupt alert journal at line {number}.') from error
@@ -112,7 +116,7 @@ def scan_document(findings, profile, level, record=None):
     incomplete = any(
         item['category'] in ('baseline_missing', 'baseline_mismatch') or (
             item['category'] == 'coverage'
-            and item.get('component') != 'notification_delivery'
+            and item.get('component') not in ('notification_delivery', 'alert_sink_delivery')
             and not item.get('optional')
         )
         for item in findings
@@ -144,6 +148,7 @@ def scan_document(findings, profile, level, record=None):
 
 COVERAGE_MESSAGES = {
     **hostwatch.GAPS,
+    **fleet.GAPS,
     **{k: v['incomplete'] for k, v in exposure.STATUS.items()},
     'lan_discovery': 'Local network discovery failed. Next step: check scanner access and retry.',
     'host_discovery': 'Inventory discovery failed. Next step: check network connectivity to the inventory hosts and retry.',
@@ -166,6 +171,10 @@ COVERAGE_MESSAGES = {
     'configuration_or_io': 'Configuration or report storage failed. Next step: check configuration and private output storage.',
     'scan_error': 'The scan stopped because of an unexpected error.',
     'overlapping_run': 'Another monitoring run is active. Next step: wait for that run to finish.',
+    'tls_certificates': 'A configured TLS certificate could not be checked. Next step: check the file or endpoint and retry.',
+    'advisory_recheck': 'A port with a saved advisory match could not be rechecked, so the match is kept. Next step: make the service reachable and identifiable to the scanner and run a deep scan.',
+    'advisory_catalog': 'The local advisory catalog could not be read or failed validation. Next step: replace it with a valid catalog file.',
+    'alert_sink_delivery': 'Alert sink delivery failed. Next step: run coldguardian notify --test and review the local report.',
     'notification_delivery': 'Phone notification delivery failed. Next step: check private notification configuration and connectivity; a summary remains pending for retry.',
 }
 
@@ -212,7 +221,7 @@ def private_file(path):
 
 def safe_finding(f):
     categories = {'new_device', 'new_ports', 'observed_host', 'auth_failed', 'dns_suffix', 'dns_long_label', 'dns_entropy', 'coverage', 'baseline_missing', 'baseline_mismatch', 'baseline_scope_review', 'baseline_approved', 'baseline_enrolled', 'scan_summary', 'source_summary',
-                  'service', 'dns_feed_match', 'link_feed_hit', 'login_burst', 'risky_service', 'peer_change', 'baseline_drift', 'host_listener', 'persistence_drift', 'upnp_mapping', 'tailscale_funnel'}
+                  'service', 'dns_feed_match', 'link_feed_hit', 'login_burst', 'risky_service', 'peer_change', 'baseline_drift', 'host_listener', 'persistence_drift', 'upnp_mapping', 'tailscale_funnel', 'tls_expiry', 'kev_match'}
     category = f.get('category')
     result = {'category': category if isinstance(category, str) and category in categories | DNS_TELEMETRY else 'other'}
     for key in ('ip', 'client_ip'):
@@ -243,16 +252,35 @@ def safe_finding(f):
         status = f.get('exposure_status')
         if isinstance(status, str) and status in messages:
             result.update(exposure_status=status, message=messages[status])
-    if f.get('scope') == hostwatch.SCOPE:
-        result['scope'] = hostwatch.SCOPE
+    if f.get('scope') == hostwatch.SCOPE or (f.get('scope') == fleet.SCOPE and 'host' in result):
+        result['scope'] = f['scope']
     if category == 'host_listener':
-        for key in ('address', 'process', 'binary'):
+        for key in ('process', 'binary'):
             if isinstance(f.get(key), str):
                 result[key] = f[key]
+        if isinstance(f.get('address'), str):
+            with suppress(ValueError):
+                result['address'], result['exposure'] = hostwatch.listener_address(f['address'])
         if type(f.get('pid')) is int and f['pid'] > 0:
             result['pid'] = f['pid']
         if f.get('protocol') in ('tcp', 'udp'):
             result['protocol'] = f['protocol']
+    if category == 'tls_expiry':
+        if isinstance(f.get('path'), str) and f['path'].startswith('/') and '\x00' not in f['path']:
+            result['path'] = f['path']
+        if isinstance(f.get('server_name'), str) and len(f['server_name']) <= 253 and exposure.NODE.fullmatch(f['server_name']):
+            result['server_name'] = f['server_name']
+        if f.get('severity') in ('warning', 'critical', 'expired'):
+            result['severity'] = f['severity']
+        if type(f.get('days_left')) is int:
+            result['days_left'] = f['days_left']
+        if isinstance(f.get('not_after'), str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', f['not_after']):
+            result['not_after'] = f['not_after']
+    if category == 'kev_match':
+        if isinstance(f.get('cve'), str) and CVE.fullmatch(f['cve']):
+            result['cve'] = f['cve']
+        if f.get('match') in ('product', 'version'):
+            result['match'] = f['match']
     if category == 'persistence_drift':
         if isinstance(f.get('path'), str) and f['path'].startswith('/'):
             result['path'] = f['path']
@@ -275,11 +303,12 @@ def safe_finding(f):
         result['change'] = f['change']
     if category == 'risky_service' and isinstance(f.get('rule'), str) and RULE_ID.fullmatch(f['rule']):
         result['rule'] = f['rule']
-    if category == 'source_summary' and f.get('status') in ('ok', 'partial'):
+    statuses = fleet.STATUSES if result.get('scope') == fleet.SCOPE else ('ok', 'partial')
+    if category == 'source_summary' and f.get('status') in statuses:
         result['status'] = f['status']
     if category == 'coverage' and isinstance(f.get('error_type'), str) and f['error_type'].isidentifier():
         result['error_type'] = f['error_type']
-    for key, pattern in (('service', SERVICE), ('product', PRODUCT)):
+    for key, pattern in (('service', SERVICE), ('product', PRODUCT), ('version', VERSION)):
         if isinstance(f.get(key), str) and pattern.fullmatch(f[key]):
             result[key] = f[key]
     if isinstance(f.get('auth_methods'), list):
@@ -308,7 +337,7 @@ MODEL_OBSERVATION_VALUES = {
 
 def model_observation(finding):
     result = safe_finding(finding)
-    for key in ('product', 'address', 'binary', 'process', 'path', 'sha256'):
+    for key in ('product', 'version', 'address', 'exposure', 'binary', 'process', 'path', 'sha256'):
         result.pop(key, None)
     for field, allowed in MODEL_OBSERVATION_VALUES.items():
         value = finding.get(field)
@@ -409,19 +438,34 @@ def report_text(findings, explanations, stamp, *, scanner_peak_rss_kib=None):
             line = 'Scan observed ' + str(f.get('host_count', 0)) + ' hosts. Network scan ' + ('complete' if f.get('network_complete') else 'incomplete') + '; log coverage ' + ('complete' if f.get('log_coverage_complete') else 'incomplete') + ' across ' + str(f.get('log_sources', 0)) + ' sources.'
         elif category == 'host_listener':
             section = services
-            endpoint = f"{f.get('protocol')} {f.get('address')}:{f.get('port')}"
+            endpoint = f"{f.get('protocol')} {f.get('address')}:{f.get('port')} ({f.get('exposure', 'unknown').replace('_', ' ')})"
             owner = f"{f.get('process', 'unknown process')} (PID {f.get('pid', 'unknown')}), {f.get('binary', 'binary unavailable')}"
             line = literal_markdown(ascii(f'{endpoint} {owner}'))
+            if f.get('scope') == fleet.SCOPE:
+                line = f"Host {f['host']}: " + line
         elif category == 'persistence_drift':
             path = ascii(f.get('path', 'unknown'))
-            line = f"Persistence file {f.get('change', 'changed')} on this machine: {literal_markdown(path)}."
+            location = f['host'] if f.get('scope') == fleet.SCOPE else 'this machine'
+            line = f"Persistence file {f.get('change', 'changed')} on {location}: {literal_markdown(path)}."
         elif category == 'source_summary' and f.get('scope') == hostwatch.SCOPE:
             section, line = coverage, f"Host watch ({hostwatch.SCOPE}): {f.get('status')}."
+        elif category == 'source_summary' and f.get('scope') == fleet.SCOPE:
+            section, line = coverage, f"Host watch on {f['host']}: {f.get('status')}."
         elif category == 'service':
             section = services
             line = address + ':' + str(f.get('port', '?')) + ' ' + f.get('service', 'unknown') + ((' (' + f['product'] + ')') if 'product' in f else '') + ((', SSH sign-in methods: ' + ', '.join(f['auth_methods'])) if 'auth_methods' in f else '')
         elif category in ('upnp_mapping', 'tailscale_funnel'):
             line = exposure.description(f)
+        elif category == 'tls_expiry':
+            where = literal_markdown(ascii(f['path'])) if 'path' in f else f"{address}:{f.get('port', '?')}"
+            when = 'expired' if f.get('severity') == 'expired' else f"expires in {f.get('days_left', '?')} days"
+            line = f"TLS certificate at {where} {when} ({f.get('not_after', 'unknown date')}). Next step: renew it."
+        elif category == 'kev_match':
+            line = (f"{address}:{f.get('port', '?')} runs {f.get('product', 'a product')} {f.get('version', '')}".rstrip()
+                    + f", listed in the local advisory catalog as {f.get('cve', 'a known exploited vulnerability')}"
+                    + (f" and {f['count'] - 1} more" if f.get('count', 1) > 1 else '')
+                    + (' (product match only; confirm the version)' if f.get('match') == 'product' else '')
+                    + '. Next step: patch or isolate the service.')
         elif category == 'source_summary':
             if 'message' not in f or f.get('exposure_status') == 'incomplete':
                 continue
@@ -517,7 +561,7 @@ def save_history(outdir, rows, extra, record, expired):
 
 
 def report(outdir, findings, explanations=None, notify=None, *, emit=True, max_age_days=None,
-           max_count=DEFAULT_REPORT_COUNT, pinned=None, save_scan=None):
+           max_count=DEFAULT_REPORT_COUNT, pinned=None, save_scan=None, mode=None, hosts=None):
     explanations = explanations or {}
     now = datetime.datetime.now(datetime.timezone.utc)
     stamp = now.strftime(ARCHIVE_STAMP)
@@ -530,6 +574,10 @@ def report(outdir, findings, explanations=None, notify=None, *, emit=True, max_a
         os.fsync(out.fileno())
     record = {'timestamp': stamp, 'scanner_peak_rss_kib': peak,
               'findings': findings, 'model_explanations': explanations}
+    if mode is not None:
+        record['mode'] = mode
+    if hosts is not None:
+        record['hosts'] = {ip: sorted(ports) for ip, ports in sorted(hosts.items())}
     if notify is not None:
         record['evidence'] = [evidence_fields(f, i) for i, f in enumerate(findings)]
         save_history(outdir, rows, extra, record, expired)

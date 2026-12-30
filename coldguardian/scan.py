@@ -7,7 +7,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 
 from . import dnswatch, rules, triage
-from .endpoints import upnp_endpoint, validate_ntfy
+from .endpoints import HOST_NAME, fleet_hosts, upnp_endpoint, validate_ntfy, validate_sinks
 from .levels import DEFAULT_LEVEL, validate_level
 from .model import endpoint
 from .scope import (
@@ -16,7 +16,6 @@ from .scope import (
 )
 
 
-HOST_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,62}')
 MAC_ADDRESS = re.compile(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}')
 ARP_TABLE = Path('/proc/net/arp')
 
@@ -77,6 +76,8 @@ def config(raw):
         raise ValueError('tailscale_funnel must be true or false')
     if type(c.get('host_watch', False)) is not bool or (c.get('host_watch') and not c.get('local_host')):
         raise ValueError('host_watch must be boolean and requires local_host when enabled')
+    if 'fleet_hosts' in c:
+        c['fleet_hosts'] = fleet_hosts(c['fleet_hosts'])
     if 'dns_api' in c:
         dnswatch.validate(c['dns_api'], inventory)
     if 'tiers' in c:
@@ -134,8 +135,15 @@ def config(raw):
     c['level'] = validate_level(c.get('level', DEFAULT_LEVEL))
     if c.get('ntfy') is not None:
         c['ntfy'] = validate_ntfy(c['ntfy'])
+    if 'alerts' in c:
+        c['alerts'] = validate_sinks(c['alerts'])
+    from . import advisories, certs
+    if 'tls_checks' in c:
+        c['tls_checks'] = certs.validate(c['tls_checks'], inventory, lan)
+    if 'advisories' in c:
+        c['advisories'] = advisories.validate(c['advisories'])
     public = {k: v for k, v in c.items() if not k.startswith('_') and k not in
-              ('deep_exclusions', 'host_watch', 'feed', 'tiers', 'dns_api', 'upnp', 'tailscale_funnel', 'level', 'model_url', 'advisory_log', 'ntfy', 'report_max_age_days', 'report_max_count')}
+              ('deep_exclusions', 'host_watch', 'fleet_hosts', 'feed', 'tiers', 'dns_api', 'upnp', 'tailscale_funnel', 'level', 'model_url', 'advisory_log', 'ntfy', 'alerts', 'report_max_age_days', 'report_max_count', 'tls_checks', 'advisories')}
     public.setdefault('model', 'dolphin3:8b')
     c['_fingerprint'] = hashlib.sha256(json.dumps(public, sort_keys=True).encode()).hexdigest()
     return c
@@ -180,7 +188,7 @@ def parse_nmap(xml, allowed, port_count=None, permitted_ports=None):
 
 
 READ_COMMANDS = {('ss', '-H', '-tulpn'), ('ip', '-j', 'addr'), ('ip', '-j', 'route'), ('tailscale', 'status', '--json'),
-                 ('tailscale', 'funnel', 'status', '--json')}
+                 ('tailscale', 'funnel', 'status', '--json'), ('ip', '-j', 'neigh', 'show'), ('arp', '-an'), ('ss', '-H', '-tuln')}
 
 
 def command(args, timeout, input=None):
@@ -196,7 +204,44 @@ DEEP_SCRIPTS = 'ssh-auth-methods,http-auth,http-title,http-server-header,' + str
 SCAN_ERRORS = (OSError, subprocess.SubprocessError, ValueError, ET.ParseError)
 PRODUCT = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._/+()-]{0,63}')
 SERVICE = re.compile(r'[a-z0-9][a-z0-9._/+-]{0,31}')
+VERSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._:+~-]{0,63}')
 AUTH_METHOD = re.compile(r'[a-z0-9][a-z0-9-]{0,31}')
+
+
+def port_state(xml, ip, port, permitted):
+    for host in ET.fromstring(xml).findall('host'):
+        if host.find("address[@addrtype='ipv4']").get('addr') != ip:
+            continue
+        for item in host.findall('ports/port'):
+            if int(item.get('portid')) == port and item.find('state') is not None:
+                return item.find('state').get('state')
+        groups = host.findall('ports/extraports')
+        reasons = [(group.get('state'), reason) for group in groups for reason in group.findall('extrareasons')]
+        try:
+            listed = {state for state, reason in reasons if reason.get('proto', 'tcp') == 'tcp'
+                      and 'ports' in reason.attrib and listed_port(reason.get('ports'), port)}
+        except ValueError:
+            return None
+        if listed:
+            return listed.pop() if len(listed) == 1 else None
+        if any('ports' in reason.attrib or reason.get('proto', 'tcp') != 'tcp' for _, reason in reasons):
+            return None
+        extra = {group.get('state') for group in groups}
+        return extra.pop() if permitted is not None and port in permitted and len(extra) == 1 else None
+    return None
+
+
+def listed_port(ports, port):
+    found = False
+    for part in ports.split(','):
+        bounds = re.fullmatch(r'([0-9]+)(?:-([0-9]+))?', part)
+        if not bounds:
+            raise ValueError('invalid port list')
+        low, high = int(bounds[1]), int(bounds[2] or bounds[1])
+        if not 1 <= low <= high <= 65535:
+            raise ValueError('invalid port range')
+        found = found or low <= port <= high
+    return found
 
 
 def service_findings(xml):
@@ -214,6 +259,8 @@ def service_findings(xml):
                 fields['service'] = service['name']
             if PRODUCT.fullmatch(service.get('product', '')):
                 fields['product'] = service['product']
+            if VERSION.fullmatch(service.get('version', '')):
+                fields['version'] = service['version']
             methods = [e.text for e in port.findall("script[@id='ssh-auth-methods']/table/elem")]
             if methods:
                 fields['auth_methods'] = sorted({m for m in methods if m and AUTH_METHOD.fullmatch(m)})
@@ -251,7 +298,7 @@ def target_input(targets, via_stdin):
     return ordered, {}
 
 
-def scan(c, profile='deep', baseline=None, top_ports=None, *, observed_peers=()):
+def scan(c, profile='deep', baseline=None, top_ports=None, *, observed_peers=(), recheck=()):
     if profile == 'deep' and 'deep_exclusions' not in c:
         raise ScopeError('Set deep_exclusions before a deep scan. Use [] if every scoped target may be probed.')
     excluded = set(c['deep_exclusions']) if profile == 'deep' else set()
@@ -314,6 +361,9 @@ def scan(c, profile='deep', baseline=None, top_ports=None, *, observed_peers=())
         snapshot = parse_nmap(xml, targets, port_count, permitted)
         if profile == 'deep':
             errors.extend(service_findings(xml))
+            errors.extend(finding('coverage', component='advisory_recheck', ip=ip, port=port, optional=True)
+                          for ip, port in sorted(recheck) if ip in snapshot
+                          and port_state(xml, ip, port, permitted) not in ('open', 'closed'))
             for item in rules.check(xml):
                 for field, pattern in (('service', SERVICE), ('product', PRODUCT)):
                     if not pattern.fullmatch(item[field]):
